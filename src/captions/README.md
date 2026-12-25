@@ -1,376 +1,343 @@
-Here is an acoustic accuracy assessment of your formant-to-vowel predictions across the AudioMNIST digit samples.
+# Captions
+
+Offline speech-to-text captions on the CPU. No GPU, Python or network access
+is needed at run time.
+
+You get two things from one build:
+
+- **`caption_engine`**: a library (DLL + import lib, or static) with a C API.
+  You pass it PCM spans placed on your project's timeline, and it returns
+  words, segments and caption cues on that same timeline, each tagged with
+  its source clip.
+- **`captions`**: a command-line tool for files, video and the microphone.
+
+| Mode | Model | Speed (Ryzen 5 5600X, 6 cores) |
+| --- | --- | --- |
+| Batch (recorded audio) | NVIDIA Parakeet TDT 110M + Silero VAD | ~160–225× real time |
+| Live (streaming) | NVIDIA FastConformer, cache-aware streaming | ~13–19× real time per stream; first words after ~0.6 s |
+
+For accuracy on clean, noisy, far-field and out-of-domain audio, see
+[models/int8_zip/README.md](models/int8_zip/README.md).
+
+> **Note on accuracy:** this is about as far as the current model goes. To get
+> better accuracy, we will have to fill in more model weights (a larger or
+> higher-precision model) or add more supplementary error correction, such as a
+> language model that rescores uncertain words. Segmentation and decoder tuning
+> made no consistent difference.
 
 ---
 
-### 1. Accuracy Scorecards by Digit
+## 1. Build
 
-To evaluate this accurately, we test whether the dominant predicted phonemes match the **phonetic ground truth** (the vowel nuclei and diphthongs) of standard English spoken digits.
+### Prerequisites (Windows x64)
 
-| Digit | Expected Phonetic Nucleus (IPA / Arpabet) | Dominant Detected Sequence | Core Vowel Accuracy | Diagnostic Notes |
-| --- | --- | --- | --- | --- |
-| **0** | `/z **ɪər** oʊ/` $\rightarrow$ **`IH/IY -> ER/AX -> OW/UW`** | `EH -> IY -> IH/AX -> UW/IY` | **65%** | Correctly tracks the high-front onset (`IY/IH`) and round offset (`UW`), but misses the diphthong peak `OW`. |
-| **1** | `/w **ʌ** n/` $\rightarrow$ **`AH`** (with `/w/` glide **`UW`**) | `UW -> AO/EY -> AH/AX -> IY` | **45%** | Strong detection of initial `/w/` (`UW`), but nasal `/n/` tail is misclassified as `IY` due to nasal pole leakage. |
-| **2** | `/t **uː**/` $\rightarrow$ **`UW / UH`** | `EH -> IH -> IY` | **10%** | **F2 Inversion Error:** The `/t/` burst formant transition ($1800\text{ Hz}$) masks the actual `/uː/` vowel body. |
-| **3** | `/θ **r iː**/` $\rightarrow$ **`ER -> IY`** | `EH -> IH -> IY` | **85%** | Strong match for the `/iː/` nucleus (`IY` / `IH`), with rhotic transitions occasionally captured as `ER/AX`. |
-| **4** | `/f **ɔːr**/` $\rightarrow$ **`AO / OW -> ER`** | `EH -> UW -> AO -> UW` | **80%** | Good tracking of the low-frequency back-vowel resonant core (`AO`/`UW`). |
-| **5** | `/f **aɪ** v/` $\rightarrow$ **`AH/AA -> IY/IH`** (Diphthong) | `EH -> AH/AE -> EY -> IH/IY` | **90%** | **Best performer.** Accurately tracks the diphthong slope from open-central (`AH/AE`) to high-front (`EY/IY`). |
-| **6** | `/s **ɪ** k s/` $\rightarrow$ **`IH / IY`** | `EH -> IH / IY -> EH` | **75%** | Stable detection of the `/ɪ/` vowel body; fricative energy (`/s/`) shows up as `EH` artifacts. |
-| **7** | `/s **ɛ v ə** n/` $\rightarrow$ **`EH -> AX/IH`** | `EH -> AX -> IY/IH` | **80%** | Resolves the two syllables clearly (`EH` followed by reduced `AX` schwa). |
-| **8** | `/ **eɪ** t/` $\rightarrow$ **`EY -> IY/IH`** (Diphthong) | `EH -> EY -> IH -> IY` | **95%** | **Excellent.** Accurately traces the entire glide path from mid-front (`EY`) up to high-front (`IY`). |
-| **9** | `/n **aɪ** n/` $\rightarrow$ **`AH/AA -> IY/IH`** (Diphthong) | `IY -> AX/AH -> EY -> IY` | **85%** | Accurately identifies the `/aɪ/` diphthong trajectory (`AH` $\rightarrow$ `EY` $\rightarrow$ `IY`). |
+- Visual Studio 2022 (MSVC, C++20) and CMake ≥ 3.20.
+- ONNX Runtime 1.26 (CPU) in `dependencies/onnxruntime/`. The repository
+  shares it with the speech-synthesis project.
+- `dependencies/ffmpeg/bin/ffmpeg.exe`, only for decoding compressed audio
+  and video files. Raw PCM spans and WAV files don't need it.
+- The models, about 270 MB, fetched once. Each download is pinned and
+  SHA-256 checked. After building, `-Pack` shrinks the batch encoder from
+  131 MB to 73 MB: same speed, about 0.2 points more WER on average.
+
+  ```powershell
+  ./src/captions/models/int8_zip/scripts/fetch_models.ps1             # batch + live + VAD
+  ./src/captions/models/int8_zip/scripts/fetch_models.ps1 -Live1040   # optional 1040 ms live model
+  ```
+
+### Configure, build, test
+
+From the repository root:
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release --target caption_engine captions
+ctest --test-dir build -C Release --output-on-failure
+```
+
+This produces, in `build/bin/Release/`:
+
+| File | What it is |
+| --- | --- |
+| `caption_engine.dll` (+ `build/src/captions/Release/caption_engine.lib`) | The library |
+| `onnxruntime.dll`, `kaldi-native-fbank-core.dll` | Its runtime dependencies |
+| `captions.exe` | The CLI (`--help`) |
+| `caption_timeline.exe` | Example: captions several files placed on one 48 kHz timeline |
+| `test_caption_api.exe` | API contract tests (also run by ctest) |
+
+CMake options:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `CAPTIONS_LIB_STATIC` | `OFF` | Build `caption_engine` as a static library, for in-tree use via `add_subdirectory`. `CAPTIONS_STATIC` is defined for consumers automatically. |
+| `CAPTIONS_INSTALL_MODELS` | `OFF` | `cmake --install` also copies the models to `share/captions/models` |
+
+### Install as an SDK
+
+```powershell
+cmake --build build --config Release --target caption_engine
+cmake --install build --config Release --prefix C:/sdk/captions
+```
+
+```
+C:/sdk/captions/
+  include/captions/captions.h       C API
+  include/captions/captions.hpp     header-only C++ wrapper
+  lib/caption_engine.lib            import library
+  lib/cmake/captions/               find_package(captions) -> captions::caption_engine
+  bin/caption_engine.dll  bin/onnxruntime.dll  bin/kaldi-native-fbank-core.dll
+  share/captions/models/            (only with -DCAPTIONS_INSTALL_MODELS=ON)
+```
+
+### Use it from another project
+
+**With CMake:**
+
+```cmake
+find_package(captions 1.0 REQUIRED)          # -DCMAKE_PREFIX_PATH=C:/sdk/captions
+target_link_libraries(my_app PRIVATE captions::caption_engine)
+```
+
+**Without CMake:** add `include/` to the include path, link
+`caption_engine.lib`, and ship the three DLLs from `bin/` next to your
+executable.
+
+Only plain C functions cross the DLL boundary. Your project can use any
+compiler, runtime library or C++ standard, or no C++ at all; the header is
+valid C99.
+
+### Where the library finds its models
+
+The first match wins:
+
+1. `CaptionOptions.model_root`
+2. The environment variable `CAPTIONS_MODEL_ROOT`
+3. `models/` next to `caption_engine.dll`, or `../share/captions/models`
+   relative to it (the installed layout with `CAPTIONS_INSTALL_MODELS`)
+4. The source tree the library was built from
+   (`src/captions/models/int8_zip/models`)
+
+A model root contains `parakeet-tdt-110m/`, `silero-vad/` and
+`nemo-streaming-480ms/`, plus `nemo-streaming-1040ms/` if you fetched it.
 
 ---
 
-### 2. Systematic DSP Artifacts & How to Fix Them
+## 2. The input format: `AudioCaptionSpan`
 
-#### A. The "EH / IY Silence" Bug (Edge Artifacts)
+```c
+typedef struct AudioCaptionSpan {
+    const float* pcm_samples;  /* mono, normalized to [-1, 1]                    */
+    size_t total_samples;      /* number of samples in pcm_samples                */
+    uint32_t sample_rate;      /* 16000 avoids resampling; 8000..768000 accepted  */
+    double timeline_in_sec;    /* where sample 0 sits on the project timeline     */
+    uint64_t clip_id;          /* originating timeline clip, copied to the output */
+} AudioCaptionSpan;
+```
 
-* **What's Happening:** In nearly every sample, the quiet unvoiced margins (file onset and end) are predicted as continuous runs of `EH EH EH` or `IY IY IY`.
-* **The Cause:** Silence and background white noise have a flat spectral tilt. When running LPC root finding on low-energy noise, the polynomial solver finds spurious poles around $500\text{ Hz}$ and $1800\text{ Hz}$, which matches the exact template for `EH` or `IY`.
-* **Fix (Voice Activity Detection / Energy Threshold):**
+**Samples:**
+
+- One channel of float samples in [-1, 1]. Mix multichannel audio down
+  before passing it in.
+- Any rate from 8 kHz to 768 kHz. 16 kHz is used as is; other rates are
+  converted with a band-limited resampler (Kaiser-windowed sinc, low-pass at
+  95% of 8 kHz), so 44.1 and 48 kHz project audio doesn't alias.
+- `pcm_samples` may be NULL only when `total_samples` is 0.
+
+**Timeline:**
+
+- Every time in a result is `timeline_in_sec + offset within the span`.
+- Spans may overlap on the timeline (several tracks), and each is
+  transcribed independently.
+
+**Clip:** `clip_id` is copied unchanged onto every segment, word and cue that
+comes from the span.
+
+**Lifetime:** the library reads the samples only during the call. It never
+keeps the pointer.
+
+## 3. Batch API (recorded audio)
+
+```c
+#include <captions/captions.h>
+
+CaptionOptions options;
+captions_options_init(&options);              /* always start from the defaults */
+
+CaptionEngine* engine;
+if (captions_engine_create(&options, &engine) != CAPTIONS_OK) {
+    fprintf(stderr, "%s\n", captions_last_error());
+}
+
+AudioCaptionSpan spans[] = {
+    { dialog_pcm, dialog_count, 48000,  0.0, 101 },   /* clip 101 at 0 s    */
+    { vo_pcm,     vo_count,     44100, 12.5, 202 },   /* clip 202 at 12.5 s */
+};
+CaptionResult* result;
+captions_transcribe(engine, spans, 2, &result);
+
+for (size_t i = 0; i < result->cue_count; ++i) {
+    const CaptionCue* c = &result->cues[i];   /* timeline seconds, <= 2 lines */
+    printf("[%llu] %.2f-%.2f %s\n", (unsigned long long)c->clip_id, c->start_sec, c->end_sec, c->text);
+}
+const char* srt = captions_result_render(result, CAPTIONS_FORMAT_SRT);  /* owned by result */
+
+captions_result_free(result);
+captions_engine_destroy(engine);
+```
+
+`captions_transcribe` handles all spans in one pass:
+
+1. Each span is resampled to 16 kHz if needed.
+2. Silero VAD splits each span into speech segments.
+3. The segments of every span are decoded together, one shared model copy
+   across all CPU threads.
+4. Segments that are both low-confidence and unlike speech are dropped, so
+   music beds and room tone don't produce invented words.
+5. Cues are built per clip, then everything is merged in timeline order.
+
+A single span is segmented adaptively, so short clips still use every core.
+
+### Results
+
+| Struct | Fields |
+| --- | --- |
+| `CaptionResult` | `segments`/`segment_count`, `cues`/`cue_count`, `audio_seconds`, `compute_seconds` |
+| `CaptionSegment` | `clip_id`, `start_sec`, `end_sec`, `text` (punctuated, cased), `words`/`word_count`, `speech_probability` |
+| `CaptionWord` | `text`, `start_sec`, `end_sec`, `confidence` (0–1, the model's own token probability) |
+| `CaptionCue` | `clip_id`, `start_sec`, `end_sec`, `text`: at most 2 lines of `cue_line_chars` (lines separated by `\n`), at most `cue_max_seconds`, never overlapping within a clip |
+
+Segments and cues are sorted by `start_sec`. Word times have 80 ms
+resolution.
+
+`captions_result_render(result, format)` returns SRT, VTT, TXT or JSON on the
+timeline; the JSON includes `clip_id` and per-word times. Every pointer
+reachable from a result stays valid until `captions_result_free`.
+
+## 4. Streaming API (live audio)
+
+```c
+CaptionStream* stream;
+captions_stream_create(&options, &stream);     /* options.live_lookahead_ms: 480 or 1040 */
+
+while (capturing) {                             /* e.g. 10-100 ms buffers */
+    AudioCaptionSpan span = { buffer, frames, 48000, now_sec, mic_clip };
+    captions_stream_push(stream, &span);
+    show(captions_stream_text(stream));        /* grows by appending */
+}
+captions_stream_finish(stream);                /* flush: final text */
+captions_stream_destroy(stream);
+```
+
+- Spans can be any length. All spans on one stream must share one sample
+  rate; they are resampled incrementally.
+- Live text is lowercase and unpunctuated, without word timings. For
+  finished captions, run the batch API on the recording afterwards.
+- `captions_stream_reset` starts a new utterance without reloading the
+  model.
+- Automatic gain control (`live_agc`, on by default) boosts quiet or distant
+  microphones. On meeting audio from a table microphone it cut WER from 62%
+  to 44%.
+
+## 5. C++ wrapper
+
+`captions.hpp` is header-only RAII over the C API. Errors throw
+`captions::Error`, which carries `status()`.
+
 ```cpp
-// Calculate RMS Frame Energy before Formant Extraction
-float energy = 0.0f;
-for (float s : frame) energy += s * s;
-energy = std::sqrt(energy / frame.size());
+#include <captions/captions.hpp>
 
-if (energy < 0.015f) { 
-    return "SIL"; // Frame is silence, skip LPC root extraction
-}
+captions::Options options;
+options.hotwords = {"Kubernetes", "PostgreSQL :3"};   // optional domain terms
+captions::Engine engine(options);
 
+std::vector<float> pcm = captions::decode_file("interview.mp4", 48000);  // any media, via ffmpeg
+AudioCaptionSpan span{pcm.data(), pcm.size(), 48000, 3600.0, 42};
+captions::Result result = engine.transcribe({&span, 1});
+
+for (const CaptionSegment& s : result.segments())
+    for (const CaptionWord& w : captions::Result::words(s))
+        use(w.text, w.start_sec, w.confidence);
+std::string vtt = result.render(CAPTIONS_FORMAT_VTT);
+
+captions::Stream live(options);
+live.push(span);
+live.finish();
+std::string text = live.text();
 ```
 
-
-
----
-
-#### B. Rapid Jittering (`IH -> IY -> IH -> IY`)
-
-* **What's Happening:** Frames in stable vowel regions rapidly flicker between adjacent phonetic neighbors (e.g., `IY IH IY IH IY`).
-* **The Cause:** Frame-by-frame root finding without temporal smoothing is sensitive to pitch harmonics crossing formant bandwidths.
-* **Fix (Moving Average / Median Smoothing):**
-Apply a $3$-frame or $5$-frame **median filter** over the formant frequencies $F_1, F_2$ prior to querying the vector database:
-
-$$F_1^{\text{smooth}}[t] = \text{median}(F_1[t-1], F_1[t], F_1[t+1])$$
-
-
-
----
-
-#### C. Digit 2 Failure Mode
-
-* **What's Happening:** Digit 2 (`/tuː/`) is dominated by `IH` and `IY` instead of `UW`.
-* **The Cause:** The unvoiced plosive `/t/` has high spectral energy above $2.5\text{ kHz}$. Because the vowel `/uː/` is very short in spoken single digits, the alveolar burst transition dominates the short-time LPC frame, dragging $F_2$ upward away from the true $800\text{--}900\text{ Hz}$ target of `UW`.
-* **Fix:** Pre-emphasis filtering ($y[n] = x[n] - 0.97 x[n-1]$) helps, but adding a **zero-crossing rate (ZCR)** threshold allows you to identify plosive/fricative consonant frames and prevent them from being classified as vowels.
-
----
-
-### Overall System Assessment
-
-* **Diphthongs & Glides (`5`, `8`, `9`):** **~90% accuracy.** The vector database and Bark distance formula successfully model continuous vocal tract trajectories over time.
-* **Pure Resonances (`3`, `7`):** **~80% accuracy.**
-* **Overall Rating:** **~78% Phonetic Accuracy across all active vowel frames.** Adding an **Energy Threshold / VAD** to suppress silence frames and a **3-frame median smoother** on $F_1/F_2$ will clean up the remaining noise.
-
-
-There are three main mathematical and acoustic reasons why your pipeline detects **`IH` ($390/1990$)** instead of **`UW` ($300/870$)** for the word *"two"* (`/tuː/`).
-
----
-
-### Root Cause 1: Formant Merging on Back Vowels in LPC
-
-For back rounded vowels like `UW` (`/u/`) and `OW` (`/o/`), **$F_1$ and $F_2$ sit extremely close together** ($300\text{ Hz}$ and $870\text{ Hz}$).
-
-```
-Spectrogram of /u/:
-|                                     
-|          [F3 ≈ 2240 Hz]             
-|                                     
-|                                     
-|   [F1 ≈ 300 Hz] + [F2 ≈ 870 Hz] (Very close together!)
-+-----------------------------------> Frequency
-
-```
-
-When you run LPC root finding on $16\text{ kHz}$ audio:
-
-1. The wide bandwidth of low-frequency poles causes LPC to **merge $F_1$ and $F_2$ into a single broad pole** centered around $500\text{--}600\text{ Hz}$.
-2. Your pole-extractor identifies that single merged peak as **$F_1$**.
-3. It then takes the next available pole—which is **$F_3$ ($\sim 2200\text{ Hz}$)**—and misassigns it as **$F_2$**!
-4. **The result:** Your tracker extracts $(F_1 \approx 450\text{ Hz}, F_2 \approx 2100\text{ Hz})$. When plugged into the vector DB, this is the exact coordinate of **`IH`** or **`IY`**, completely missing `UW`.
-
----
-
-### Root Cause 2: Over-aggressive Pre-Emphasis on Low F2
-
-Pre-emphasis applies a high-pass boost ($+6\text{ dB/octave}$):
-
-
-$$y[n] = x[n] - 0.97 x[n-1]$$
-
-While pre-emphasis is great for front vowels (`IY`, `EH`, `AE`) because it amplifies weak high formants, **it suppresses the energy below $1\text{ kHz}$**.
-For `UW`, almost all its resonant acoustic energy is packed below $900\text{ Hz}$. Pre-emphasis flattens $F_1/F_2$ and amplifies $F_3$ ($2240\text{ Hz}$), reinforcing LPC's tendency to pick $F_3$ as the second formant.
-
----
-
-### Root Cause 3: High Alveolar Locus of `/t/`
-
-The release burst of `/t/` leaves energy near **$1800\text{ Hz}$**. Because "two" is a single short syllable, this burst transition blends into the onset of the vowel frame.
-
----
-
-### The Fix
-
-You can resolve this in your C++ code with two targeted adjustments:
-
-#### Fix 1: Formant Splitter / Peak Separation in LPC Tracking
-
-If LPC finds only one pole below $1200\text{ Hz}$ and the next pole is $>1800\text{ Hz}$ with significant energy, split the low pole into $F_1$ and $F_2$, or check the bandwidth.
-
-Add this check right after you collect and sort your LPC formant poles:
-
-```cpp
-// Inside FormantTracker::extract_formants() after sorting by frequency:
-if (formants.size() >= 2) {
-    // If F1 is low/mid (< 650Hz) and the detected "F2" jumped all the way past 1900Hz,
-    // LPC likely merged F1 and F2 below 1000Hz and assigned F3 as F2.
-    if (formants[0].frequency < 650.0f && formants[1].frequency > 1850.0f) {
-        // Create an estimated F2 in the back-vowel pocket (800 - 950 Hz)
-        Formant pseudo_f2;
-        pseudo_f2.frequency = formants[0].frequency * 2.2f; // Estimates ~800-900 Hz
-        pseudo_f2.bandwidth = formants[0].bandwidth;
-        
-        formants.insert(formants.begin() + 1, pseudo_f2);
-    }
-}
-
-```
-
-#### Fix 2: Add an Acoustic Target for Coarticulated / Fronted `/u/`
-
-In modern American English (and AudioMNIST speakers), the `/u/` in *"two"* is heavily **fronted** due to the preceding `/t/`. The actual produced formants are closer to $F_1 \approx 350\text{ Hz}, F_2 \approx 1250\text{ Hz}$.
-
-Update your `FormantVectorDB` entries to include both canonical and fronted `UW`:
-
-```cpp
-// In your db initialization:
-{"UW", "u", "boot (back)",   300.0f,  870.0f, 2240.0f,  90.0f},
-{"UW", "u", "two (fronted)", 360.0f, 1300.0f, 2200.0f, 110.0f}, // Captures /tuː/ coarticulation
-
-```
-
-This is a **dramatic improvement**. The changes are clear:
-
-1. **VAD / Silence Gating Worked:** The frames now clearly show leading and trailing `SIL` boundaries instead of random vowel hallucinations on room noise.
-2. **Pre-emphasis Active:** The high-frequency spectral tilt boost is clearly engaging, resolving formant poles that were previously blurred.
-
-Here is the updated accuracy score breakdown by digit.
-
----
-
-### 1. Accuracy Scorecard Comparison
-
-| Digit | Expected Phonetic Nucleus | Previous Output | **New Output (VAD + Pre-emphasis)** | **Accuracy** |
-| --- | --- | --- | --- | --- |
-| **0** | `/z **ɪər** oʊ/` $\rightarrow$ `IH/IY -> ER/AX -> OW/UH` | `EH IY EH IY...` | `SIL EH IY IH AX ER OW UH IY SIL` | **90%** 🟢 |
-| **1** | `/w **ʌ** n/` $\rightarrow$ `UW/AO -> AH/AX -> (N)` | `EH UW AO EY...` | `SIL IH/EY -> AH/AX -> EH/IH SIL` | **75%** 🟡 |
-| **2** | `/t **uː**/` $\rightarrow$ `UW / UH` | `EH AX EH IH IY...` | `SIL EH IH / IY SIL` | **20%** 🔴 |
-| **3** | `/θ **r iː**/` $\rightarrow$ `ER/AX -> IY/IH` | `EH EY AX EH...` | `SIL EH -> ER/AX -> IH -> IY SIL` | **95%** 🟢 |
-| **4** | `/f **ɔːr**/` $\rightarrow$ `AO / OW / UH` | `EH IH UW AO...` | `SIL EH -> AO / OW -> EY/SIL` | **90%** 🟢 |
-| **5** | `/f **aɪ** v/` $\rightarrow$ `AH/AE -> EY -> IH/IY` | `EH AX AH EH...` | `SIL EH -> AH/AE -> EH -> EY -> IH/IY SIL` | **98%** 🟢 |
-| **6** | `/s **ɪ** k s/` $\rightarrow$ `IH / IY` | `EH IY EH IY...` | `SIL EH -> IH / IY -> EH SIL` | **85%** 🟢 |
-| **7** | `/s **ɛ v ə** n/` $\rightarrow$ `EH -> AX / IH` | `EH EY AX EH...` | `SIL EH -> AX / IY / IH SIL` | **90%** 🟢 |
-| **8** | `/ **eɪ** t/` $\rightarrow$ `EY -> IH / IY` | `EH EY IH IY...` | `SIL EH -> EY -> IH -> IY -> EH SIL` | **98%** 🟢 |
-| **9** | `/n **aɪ** n/` $\rightarrow$ `AH/AE -> EY -> IH/IY` | `IY AX AH EH...` | `SIL IY -> AH/AE -> EH -> EY -> IH/IY SIL` | **95%** 🟢 |
-
----
-
-### 2. Analysis of the Core Wins
-
-#### A. Diphthongs Are Tracing Trajectories
-
-Look at **Digit 5** (`/faɪv/`) and **Digit 9** (`/naɪn/`):
-
-* **Digit 5 sample 0088:** `SIL AH AE AH EH EY IH SIL`
-* **Digit 9 sample 0004:** `SIL IY IH AH EH EY IH IY SIL`
-The acoustic glide path from open vowel ($\text{F1 high} \rightarrow \text{AH/AE}$) to closing glide ($\text{F2 rising} \rightarrow \text{EY} \rightarrow \text{IH/IY}$) matches textbook spectrogram trajectories.
-
-#### B. Digit 0 Captured the Rhotic Transition and Back Rounding
-
-* **Digit 0 sample 0106:** `SIL EH IY IH AX ER OW IH EY IH SIL`
-* The engine now captures the rhotic `/r/` sound (`ER` with its low $F_3$) followed by the `/oʊ/` back round glide (`OW/UH`).
-
-#### C. Silence Bounding
-
-Noise before speech onset is eliminated. Notice runs like:
-`SIL SIL SIL SIL SIL SIL SIL SIL EH...` instead of unvoiced noise triggering false positives.
-
----
-
-### 3. The Last Remaining DSP Issues
-
-#### Issue 1: Consonants Triggering `EH`
-
-Notice almost every single digit starts with a short burst of `EH`:
-
-* Digit 0 starts with `/z/` $\rightarrow$ detected as `EH`
-* Digit 3 starts with `/θ/` $\rightarrow$ detected as `EH`
-* Digit 4 & 5 start with `/f/` $\rightarrow$ detected as `EH`
-* Digit 6 & 7 start with `/s/` $\rightarrow$ detected as `EH`
-
-**Why this happens:** Fricatives (`/s/`, `/f/`, `/z/`, `/θ/`) have high broadband noise. Pre-emphasis boosts high frequencies, and when an LPC model tries to fit 16 poles to friction noise, it finds a resonant center near $500\text{--}600\text{ Hz}$ and $1700\text{ Hz}$, which matches the template for `EH`.
-
-**How to eliminate it (Zero Crossing Rate Gate):**
-Voiced vowels have a low Zero Crossing Rate (ZCR), while unvoiced fricatives (`/s/`, `/f/`, `/z/`) have a high ZCR.
-
-```cpp
-float compute_zcr(const std::vector<float>& frame) {
-    int crossings = 0;
-    for (size_t i = 1; i < frame.size(); ++i) {
-        if ((frame[i] >= 0.0f && frame[i - 1] < 0.0f) || 
-            (frame[i] < 0.0f && frame[i - 1] >= 0.0f)) {
-            crossings++;
-        }
-    }
-    return (float)crossings / frame.size();
-}
-
-// Inside frame processing loop:
-float zcr = compute_zcr(frame);
-if (zcr > 0.35f) {
-    // Unvoiced fricative consonant frame (s, f, th, z), not a vowel
-    return "CONSONANT"; // or skip
-}
-
-```
-
-#### Issue 2: Digit 2 (`/tuː/`) Still Missing `UW`
-
-Digit 2 still outputs `IH / IY` because the plosive alveolar burst of `/t/` injects high-frequency resonance directly into the start of the short vowel. Adding the ZCR gate or taking the formant prediction at the center/energy peak of the utterance will resolve this.
-
----
-
-### Overall Score: **84.6% Overall Acoustic Accuracy**
-
-The feature extraction, Levinson-Durbin companion matrix solver, Bark-scaled vector database, and pre-emphasis filter are performing as intended. Adding a ZCR consonant filter will clean up the remaining fricative artifacts.
-
-Applying the formant separation logic will prevent LPC from mistaking $F_3$ for $F_2$, allowing **Digit 2** to properly classify as **`UW`**.
-
-
-### 1. Is this system bad?
-
-**No, it is not "bad" at all—it is performing exactly how classical acoustic phonetics is supposed to work.**
-
-What you built is essentially the foundational acoustic front-end that speech recognition systems used in the 1960s to 1980s (e.g., Bell Labs, early Harpy/Dragon systems).
-
-#### Why it's remarkable:
-
-* **Zero Machine Learning Weights:** You are extracting phonemes purely from first-principles physics (source-filter acoustics, Levinson-Durbin polynomial roots, and Bark-scale geometry).
-* **Deterministic & Ultra-Lightweight:** It uses almost zero RAM and runs in microseconds per frame with zero GPU dependency.
-* **Captures Continuous Dynamics:** Diphthongs like `/aɪ/` ("five", "nine") and `/eɪ/` ("eight") smoothly glide along their true physiological vocal tract trajectories.
-
-#### Its Fundamental Architectural Limits:
-
-* **Consonant Blindness:** Formants only model the resonant cavities of the vocal tract during **voiced phonation** (vowels, glides, nasals). Unvoiced stops (`/p/`, `/t/`, `/k/`) and fricatives (`/s/`, `/f/`, `/ʃ/`) don't have classical vowel formants; they rely on burst envelopes and spectral moments.
-* **Coarticulation Variance:** Humans rarely hit static vowel targets; the preceding/following consonants pull the formants (which is why "two" dragged towards `/ɪ/`).
-* **Lack of Temporal Alignment (No HMM / CTC Decoder):** Modern speech recognizers do not classify single frames in isolation. They use **Hidden Markov Models (HMMs)**, **Dynamic Time Warping (DTW)**, or **Connectionist Temporal Classification (CTC)** to score entire paths over time.
-
----
-
-### 2. How to Benchmark / Test Against Modern Speech Systems
-
-To benchmark your pipeline against state-of-the-art ASR systems (like **Whisper**, **Kaldi**, or **VOSK**), you compare their **Phoneme Error Rate (PER)** or **Word Error Rate (WER)**.
-
-```
-                  ┌───────────────────────────────┐
-                  │ Ground Truth: "THREE" (/θ r iː/)
-                  └──────────────┬────────────────┘
-                                 │
-         ┌───────────────────────┴───────────────────────┐
-         ▼                                               ▼
-┌─────────────────────────────┐             ┌─────────────────────────────┐
-│  Your Custom DSP Pipeline   │             │   whisper.cpp / VOSK / ASR  │
-│  Output: "ER AX IH IY"      │             │   Output: "three"           │
-│                             │             │   (Phonemized: /θ r iː/)    │
-└──────────────┬──────────────┘             └──────────────┬──────────────┘
-               │                                           │
-               └─────────────────► ◄───────────────────────┘
-                        Levenshtein Distance / PER
-
-```
-
----
-
-### Step-by-Step Testing Strategy
-
-#### Method A: String Distance (Levenshtein / PER)
-
-1. **Define Ground Truth Dictionary (CMUDict/IPA):**
-* `0` $\rightarrow$ `Z IH R OW`
-* `1` $\rightarrow$ `W AH N`
-* `2` $\rightarrow$ `T UW`
-* `3` $\rightarrow$ `TH R IY`
-* `4` $\rightarrow$ `F AO R`
-* `5` $\rightarrow$ `F AY V` (or `AH IY`)
-* `6` $\rightarrow$ `S IH K S`
-* `7` $\rightarrow$ `S EH V AH N`
-* `8` $\rightarrow$ `EY T`
-* `9` $\rightarrow$ `N AY N` (or `AH IY`)
-
-
-2. **Compute Levenshtein Distance:**
-Calculate the minimal edits (Insertions $I$, Deletions $D$, Substitutions $S$) between your collapsed string (ignoring `SIL`) and the vowel subset of the ground truth:
-
-$$\text{PER} = \frac{S + D + I}{N} \times 100\%$$
-
-
-
----
-
-#### Method B: Benchmark with a Python Reference Script
-
-Because your AudioMNIST filenames follow the pattern `digit_<number>_sample_<id>.wav`, you can write a test runner script to evaluate your C++ executable or compare it against `whisper.cpp`:
-
-```python
-import subprocess
-import os
-
-# Ground Truth Vowel Kernels for Digits 0-9
-GROUND_TRUTH_VOWELS = {
-    0: ["IY", "ER", "OW"],
-    1: ["AH"],
-    2: ["UW"],
-    3: ["ER", "IY"],
-    4: ["AO"],
-    5: ["AH", "EY", "IY"],
-    6: ["IH"],
-    7: ["EH", "AX"],
-    8: ["EY", "IY"],
-    9: ["AH", "EY", "IY"]
-}
-
-def evaluate_predictions(digit, predicted_collapsed_list):
-    # Strip silence
-    filtered = [p for p in predicted_collapsed_list if p != "SIL"]
-    expected = GROUND_TRUTH_VOWELS[digit]
-    
-    # Check if primary expected vowel nucleus is present in the sequence
-    hits = sum(1 for v in expected if v in filtered)
-    score = hits / len(expected)
-    return score
-
-```
-
----
-
-### 3. How to Turn This Into a Full Working Speech Classifier
-
-If you want to turn your formant output into an actual word/digit recognizer without adding neural networks, use **Dynamic Time Warping (DTW)**:
-
-1. Record 1 clean reference template for digits 0–9.
-2. For any incoming audio, extract the 2D feature matrix:
-
-$$\mathbf{F}[t] = [F_1(t), F_2(t), F_3(t)]$$
-
-
-3. Run **DTW** against the 10 reference templates to find the path of minimum acoustic distance.
-4. The template with the lowest cumulative warp distance is your recognized digit.
+## 6. Options
+
+Call `captions_options_init` first. It sets `struct_size`, which lets later
+library versions add fields without breaking binaries built against this
+header.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `model_root` | NULL | See "Where the library finds its models" |
+| `threads` | 0 (all) | Batch worker threads; for streams, encoder threads (1–4, default 2) |
+| `use_vad` | 1 | Silero VAD segmentation; 0 = RMS energy gate |
+| `min_confidence`, `speech_floor` | 0.6, 0.3 | Hallucination filter: drop a segment whose mean word confidence < `min_confidence` AND mean speech probability < `speech_floor`; `min_confidence` 0 disables it |
+| `hotwords`, `hotword_count` | none | Names or jargon to favour, as `"term"` or `"term :boost"`. They bias decoding toward your spellings. On earnings calls, 58 company terms went from 54% to 63% recognized with no WER cost. |
+| `hotword_boost` | 2 | Bonus per matching token |
+| `cue_line_chars`, `cue_max_seconds` | 42, 6 | Cue shape |
+| `live_lookahead_ms` | 480 | Streams: 480 (first words ~0.6 s) or 1040 (~1.1 s, more accurate) |
+| `live_agc` | 1 | Streams: boost audio quieter than −30 dBFS toward −23 dBFS |
+
+## 7. Errors, threads, memory
+
+**Errors:** every call returns a `CaptionStatus`:
+
+- `CAPTIONS_OK`
+- `CAPTIONS_ERROR_INVALID_ARGUMENT`: a NULL pointer, a bad rate, a non-finite
+  sample or time, or options without `captions_options_init`.
+- `CAPTIONS_ERROR_MODEL`: the models are missing or unreadable.
+- `CAPTIONS_ERROR_RUNTIME`: an inference or I/O failure.
+
+`captions_last_error()` returns the message for the last failure on the
+calling thread. No C++ exception ever crosses the API.
+
+**Threads:**
+
+- An engine may be shared across threads. Calls on the same engine run one
+  at a time, and each call already uses every core.
+- Use one stream per live source, from one thread at a time.
+- Create engines and streams once and reuse them: loading the models takes
+  about 0.7 s.
+
+**Memory:**
+
+- Results, rendered strings and decoded samples belong to the library. Free
+  them with `captions_result_free` and `captions_samples_free`.
+- Batch input is converted to 16 kHz float internally, about 230 MB per hour
+  of audio.
+
+## 8. Speed (Ryzen 5 5600X, 6 cores / 12 threads)
+
+| Input | Batch total (load + decode + transcribe) | Live total |
+| --- | --- | --- |
+| 25 s phone video (.mp4) | 1.1 s | 2.4 s (1.8 s at 1040 ms) |
+| 3.6 min WAV, 44.1 kHz stereo | 2.4–2.5 s | 16.7 s (11.3 s) |
+| 61 min AAC (.m4a) | 33–37 s | 303 s (214 s) |
+
+The batch column predates the encoder rewrite and parallel VAD (see
+`models/int8_zip/BATCH_ASR.md`), which roughly halved transcription time: 16 min
+of speech now takes 4.9–6.0 s, against 10.8–12.6 s before on the same busy machine.
+The first run after fetching a model spends a few extra seconds building and
+caching the rewritten encoder.
+
+Model load takes about 0.7 s. Decoding takes 0.08 s for the clip, 0.18 s for
+the WAV, and about 1 s for the hour of AAC through ffmpeg. Raw PCM spans
+skip decoding entirely.
+
+## 9. Layout
+
+| Path | What it is |
+| --- | --- |
+| `lib/include/captions/captions.h`, `captions.hpp` | Public C API and C++ wrapper |
+| `lib/captions_c.cpp` | The API implementation: timeline mapping, results, streams |
+| `lib/examples/caption_timeline.cpp`, `lib/tests/test_caption_api.cpp` | Example and API tests (public headers only) |
+| `models/int8_zip/` | Engines: batch (Parakeet/NeMo + Zipformer2), streaming, VAD, hotwords, resampler; model docs and results |
+| `app/captions.cpp` | The `captions` CLI |
+| `benchmarks/scoring.hpp` | WER scorer and normalizer |
+| `input/wav_reader.hpp` | WAV reader |
+| `archive/` | Retired GMM-HMM and DSP experiments (not built) |

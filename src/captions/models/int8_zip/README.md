@@ -61,7 +61,8 @@ Cyberpunk".
 
 | | |
 | --- | --- |
-| 1.08 h recording, batch (`--longform`) | 27.5 s, **141× real time** |
+| 1.08 h recording, batch (`--longform`), before the encoder rewrite | 27.5 s, 141× real time |
+| 16 min of mixed speech, batch, before / after the rewrite (same busy machine) | 76–89× / **161–195× real time** |
 | 3.6 min music-backed vocals, end to end incl. model load | **2.4 s** (was 6.4 s) |
 | Live, one stream on 2 threads | ~17× real time |
 
@@ -105,6 +106,7 @@ subword pieces. A term the vocabulary can't spell is reported and skipped.
 | `--workers N`, `--threads T` | hardware threads, 1 | Batch parallelism: one shared model copy, one encoder call per worker thread |
 | `--models <dir>` | batch `models/parakeet-tdt-110m`, live `models/nemo-streaming-480ms` | Any NeMo transducer/CTC or Zipformer2 export |
 | `--verbose` | off | Time breakdown |
+| `--pack-model <dir>` | — | Write `encoder.int5.pack`, the encoder at about half the size, next to the original in `<dir>` |
 
 ## Robustness: what does what
 
@@ -192,6 +194,7 @@ std::string srt = captions::render(captions::CaptionFormat::srt, segments, cues)
 | --- | --- |
 | `include/captions/caption_engine.hpp`, `caption_engine.cpp` | `CaptionEngine`, model locations, hallucination filter, cues, SRT/VTT/TXT/JSON |
 | `include/captions/batch_asr.hpp`, `batch_asr.cpp` | Segmenter; worker pool; NeMo TDT/CTC and Zipformer2 decoders |
+| `graph_optimizer.hpp`, `graph_optimizer.cpp` | One-time native rewrite of the batch encoder for AVX2 speed |
 | `include/captions/vad.hpp`, `vad.cpp` | Striped, batched Silero VAD |
 | `include/captions/streaming_asr.hpp`, `streaming_asr.cpp` | Live decoder: NeMo cache-aware FastConformer (default) or Zipformer2 |
 | `include/captions/hotwords.hpp`, `hotwords.cpp` | Domain-term prefix tree and logit biasing |

@@ -7,6 +7,8 @@
 *.wav
 dsp_env
 Lib
+# ...but not the caption engine library sources (Windows matches "Lib" case-insensitively)
+!/src/captions/lib/
 
 _archive
 # Build artifacts

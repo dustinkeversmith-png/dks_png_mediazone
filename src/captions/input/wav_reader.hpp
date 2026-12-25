@@ -46,13 +46,15 @@ inline std::uint32_t read_u32(std::istream& in) {
 
 }  // namespace detail
 
-// Reads `path` as mono at `target_sample_rate_hz`. Throws on anything it cannot
+// Reads `path` as mono at `target_sample_rate_hz` (0 = the file's own rate;
+// captions::load_audio uses that and a band-limited resampler, since the
+// linear interpolation below aliases when downsampling). Throws on anything it cannot
 // represent exactly rather than silently returning wrong-rate audio - a caption
 // benchmark that quietly decodes at the wrong rate reports a plausible but
 // meaningless WER.
 [[nodiscard]] inline Wav read_wav_mono(const std::filesystem::path& path,
                                        int target_sample_rate_hz = 16000) {
-    if (target_sample_rate_hz <= 0) throw std::invalid_argument("target sample rate must be positive");
+    if (target_sample_rate_hz < 0) throw std::invalid_argument("target sample rate must not be negative");
 
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open WAV: " + path.string());
@@ -114,6 +116,7 @@ inline std::uint32_t read_u32(std::istream& in) {
         mono[frame] = static_cast<float>(sum / channels);
     }
 
+    if (target_sample_rate_hz == 0) return {static_cast<int>(sample_rate), std::move(mono)};
     if (static_cast<int>(sample_rate) == target_sample_rate_hz) {
         return {target_sample_rate_hz, std::move(mono)};
     }

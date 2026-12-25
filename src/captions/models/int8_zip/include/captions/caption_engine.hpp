@@ -10,6 +10,7 @@
 // cache-aware streaming FastConformer in models/nemo-streaming-480ms (live_model_dir()).
 
 #include <captions/batch_asr.hpp>
+#include <cstdint>
 #include <captions/vad.hpp>
 #include <filesystem>
 #include <memory>
@@ -19,7 +20,7 @@
 
 namespace captions {
 
-// Model directories inside the source tree (fixed at build time; relocated
+// Model directories: $CAPTIONS_MODEL_ROOT if set, else inside the source tree (fixed at build time; relocated
 // builds search upward from the working directory).
 std::filesystem::path model_root();
 std::filesystem::path default_model_dir();  // batch: model_root()/parakeet-tdt-110m
@@ -27,7 +28,11 @@ std::filesystem::path live_model_dir();     // live:  model_root()/nemo-streamin
 
 // Graph files in `dir`: encoder/decoder/joiner (transducers) or model (CTC).
 struct ModelFiles { std::filesystem::path encoder, decoder, joiner, tokens; };
-ModelFiles model_files(const std::filesystem::path& dir);
+// Prefers a packed encoder (see pack_model) unless `packed` is false.
+ModelFiles model_files(const std::filesystem::path& dir, bool packed = true);
+// Writes encoder.int5.pack next to the INT8 or FP32 encoder in `dir`: half the
+// size, same speed. model_files() then prefers it. Returns its path.
+std::filesystem::path pack_model(const std::filesystem::path& dir);
 
 struct CaptionEngineConfig {
     std::filesystem::path models;  // empty = default_model_dir(); a Zipformer2 dir also works
@@ -36,8 +41,10 @@ struct CaptionEngineConfig {
     int batch = 0;                 // segments per encoder call; 0 = per model (Parakeet 1, Zipformer2 16)
     int beam = 4;                  // Zipformer2 modified beam search; Parakeet decodes greedy TDT
     bool share_sessions = true;    // one model copy for all workers (load once)
+    bool optimize_encoder = true;  // Parakeet: faster rewritten encoder graph, built on first load and cached
     // Short recordings are cut into shorter segments so every worker has work.
     bool adaptive_segments = true;
+    double adaptive_floor_seconds = 0;  // shortest adaptive segment; 0 = per model (Parakeet 8 s, Zipformer2 4 s)
     // Neural voice activity detection for segmentation; empty path =
     // model_root()/silero-vad/silero_vad.onnx, use_vad = false = RMS gate.
     bool use_vad = true;
@@ -49,6 +56,7 @@ struct CaptionEngineConfig {
     std::vector<HotwordPhrase> hotwords;
     float hotword_boost = 2.0F;
     float hotword_start = 0.25F;  // fraction of the boost given to a phrase's first token
+    float blank_penalty = 0.0F;   // Parakeet: subtracted from the blank logit (fewer deletions, more insertions)
     SegmenterConfig segmenter;
     std::filesystem::path ffmpeg;  // empty = dependencies/ffmpeg/bin/ffmpeg.exe above cwd, else PATH
 };
@@ -90,8 +98,10 @@ private:
 // AND unlike speech (mean VAD probability < speech_floor).
 bool keep_segment(const SegmentResult& segment, float min_confidence, float speech_floor);
 
-// 16 kHz mono float from any media file (ffmpeg pipe; WAV read natively).
-std::vector<float> load_audio(const std::filesystem::path& path, const std::filesystem::path& ffmpeg = {});
+// Mono float from any media file (ffmpeg pipe; WAV read natively),
+// 16 kHz unless sample_rate says otherwise.
+std::vector<float> load_audio(const std::filesystem::path& path, const std::filesystem::path& ffmpeg = {},
+                              std::uint32_t sample_rate = 16000);
 
 // ---- Caption formatting --------------------------------------------------
 struct Cue { double start = 0, end = 0; std::string text; };

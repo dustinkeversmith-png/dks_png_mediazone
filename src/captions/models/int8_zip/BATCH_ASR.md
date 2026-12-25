@@ -7,10 +7,10 @@ stages. Accuracy tables are in [README.md](README.md).
    through the native `ffmpeg.exe` on a pipe as 16 kHz mono float. One hour of
    AAC audio decodes in under a second.
 2. **VAD** (`vad.cpp`). Silero VAD v5 gives a speech probability per 32 ms.
-   The model is recurrent, so the recording is cut into up to 256 stripes of at
-   least 2 s, each warmed up on the 0.5 s before it, and all stripes advance
-   together along the batch axis. That is a few hundred calls per hour
-   instead of ~112,000.
+   The model is recurrent, so recordings are cut into stripes of 2-10 s, each
+   warmed up on the 0.5 s before it. Stripes of similar length, from any
+   recording, advance 16 at a time along the batch axis, and the batches are
+   spread over all cores.
 3. **Segment** (`segment_audio`).
    - Speech opens at probability ≥ 0.02 and closes below 0.01.
    - Pauses shorter than 1 s stay inside a segment, with 200 ms of padding on
@@ -47,7 +47,29 @@ stages. Accuracy tables are in [README.md](README.md).
    - Each cue is held for 0.4 s after its last word, never into the next cue.
    - Model casing and punctuation are kept as-is; uppercase-only models are
      sentence-cased.
-7. **Load time.** The first session load saves ONNX Runtime's optimized
+7. **Encoder rewrite** (`graph_optimizer.cpp`). On first load the exported
+   encoder is rewritten natively (it parses the ONNX file itself; no Python)
+   and cached. The words that come out are the same to within 0.1 points of WER.
+   - Weights go from U8 with one scale per matrix to 7-bit S8 with one scale
+     per output column. AVX2 then uses its U8xS8 kernels. 8-bit weights
+     saturate them: VoxPopuli WER rose from 9.0% to 10.6%.
+   - Pointwise convolutions become matrix products; depthwise and subsampling
+     convolutions go back to FP32.
+   - The projected position tables are computed once instead of on every call.
+   - Length masks are removed, because a single unpadded segment has none.
+   - It handles one segment of up to 20.48 s per call. Longer segments
+     (`--max-seg` above 20) or `--batch` above 1 use the exported graph.
+     `--original-encoder` always does.
+   - **Packed file** (`encoder.int5.pack`, 73 MB instead of 131 MB): the same
+     rewritten graph with 5-bit weights, written by `--pack-model <dir>` and
+     preferred when present. It is unpacked in memory at load, so it runs on
+     the same kernels at the same speed, and the cache holds only the graph
+     structure (3 MB). It rejects `--max-seg` above 20 and `--batch` above 1.
+     Mean WER over the eight full test sets is 13.67%, against 13.47% for the
+     7-bit rewrite and 13.49% for the original INT8 export; Common Voice
+     (+0.65) and VoxPopuli (+0.42) lose most. `--original-encoder` uses the
+     INT8 file if it is still there.
+8. **Load time.** The first session load saves ONNX Runtime's optimized
    graph in `<model dir>/.ort-cache/`, keyed by runtime version, model size
    and modification time, and CPU model. Later loads skip optimization, so
    setup for a short file drops from ~1.3 s to ~0.8 s. Deleting the folder is

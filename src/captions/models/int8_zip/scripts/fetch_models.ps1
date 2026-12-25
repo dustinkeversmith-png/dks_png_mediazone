@@ -1,15 +1,17 @@
 # Downloads the caption models (native tools only: curl + tar), pinned by
 # URL and SHA-256. Rerunning skips models that are already present.
 #
-#   models/parakeet-tdt-110m/   batch captions: NVIDIA Parakeet TDT 110M (INT8),
-#                               36k hours of multi-domain English, punctuation + casing
+#   models/parakeet-tdt-110m/   batch captions: NVIDIA Parakeet TDT 110M, 36k hours of
+#                               multi-domain English, punctuation + casing. INT8 encoder,
+#                               131 MB. -Pack (after building captions.exe) replaces it with
+#                               a 73 MB 5-bit one: same speed, about 0.2 points more WER
 #   models/silero-vad/          Silero VAD v5 (MIT) for segmentation and hallucination filtering
 #   models/nemo-streaming-480ms/ live captions: NeMo cache-aware streaming FastConformer (INT8),
 #                               multi-domain English, 560 ms chunks
 #   (models/librispeech, the older streaming Zipformer2, is optional: fetch_streaming_asr.py)
 #
-# Usage (repository root): ./src/captions/models/int8_zip/scripts/fetch_models.ps1 [-Live1040]
-param([switch]$Live1040)
+# Usage (repository root): ./src/captions/models/int8_zip/scripts/fetch_models.ps1 [-Live1040] [-Pack]
+param([switch]$Live1040, [switch]$Pack)
 $ErrorActionPreference = 'Stop'
 $models = Join-Path (Split-Path -Parent $PSScriptRoot) 'models'
 
@@ -25,7 +27,9 @@ function Get-Verified([string]$url, [string]$sha256, [string]$out) {
 
 # Parakeet TDT 110M, sherpa-onnx INT8 export (CC-BY-4.0, NVIDIA).
 $parakeet = Join-Path $models 'parakeet-tdt-110m'
-if (!(Test-Path (Join-Path $parakeet 'encoder.int8.onnx'))) {
+$packed = Join-Path $parakeet 'encoder.int5.pack'
+$int8 = Join-Path $parakeet 'encoder.int8.onnx'
+if (!(Test-Path $packed) -and !(Test-Path $int8)) {
     $name = 'sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8'
     $archive = Join-Path $env:TEMP "$name.tar.bz2"
     Get-Verified "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$name.tar.bz2" `
@@ -37,6 +41,17 @@ if (!(Test-Path (Join-Path $parakeet 'encoder.int8.onnx'))) {
     Rename-Item (Join-Path $models $name) 'parakeet-tdt-110m'
     Write-Host "Parakeet TDT 110M -> $parakeet"
 } else { Write-Host "Parakeet TDT 110M present" }
+$captions = Join-Path $PSScriptRoot '../../../../../build/bin/Release/captions.exe'
+if ($Pack -and !(Test-Path $packed)) {
+    if (Test-Path $captions) {
+        & $captions --pack-model $parakeet
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path $packed)) { throw 'Packing the encoder failed; the INT8 encoder is kept and still works' }
+    } else { throw 'Build the captions target first; -Pack uses captions.exe' }
+}
+if ($Pack -and (Test-Path $int8)) {
+    Remove-Item -LiteralPath $int8 -Force
+    Get-ChildItem (Join-Path $parakeet '.ort-cache') -Filter 'encoder.int8.*' -ErrorAction SilentlyContinue | Remove-Item -Force
+}
 
 # Silero VAD v5 ONNX, pinned to an onnx-community/silero-vad revision.
 $vad = Join-Path $models 'silero-vad'

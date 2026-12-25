@@ -1,14 +1,16 @@
 #include <captions/caption_engine.hpp>
+#include "graph_optimizer.hpp"
+#include <fstream>
 #include <input/wav_reader.hpp>
+#include <captions/resample.hpp>
+#include <optional>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <exception>
-#include <mutex>
-#include <thread>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -72,9 +74,21 @@ std::string display_word(const std::string& word, bool capitalize) {
 }
 } // namespace
 
-// Model root fixed at build time; relocated builds search above the working
+// $CAPTIONS_MODEL_ROOT, else the root fixed at build time; relocated builds search above the working
 // directory for the source-tree layout instead.
 fs::path model_root() {
+#ifdef _MSC_VER
+    char* env = nullptr;
+    size_t env_size = 0;
+    if (_dupenv_s(&env, &env_size, "CAPTIONS_MODEL_ROOT") == 0 && env) {
+        const std::string value(env);
+        std::free(env);
+        if (!value.empty()) return fs::path(std::u8string(value.begin(), value.end()));
+    }
+#else
+    if (const char* env = std::getenv("CAPTIONS_MODEL_ROOT"); env && *env)
+        return fs::path(std::u8string(env, env + std::strlen(env)));
+#endif
     fs::path root = CAPTIONS_MODEL_ROOT;
     if (fs::exists(root)) return root;
     for (fs::path base = fs::current_path();; base = base.parent_path()) {
@@ -87,25 +101,48 @@ fs::path model_root() {
 fs::path default_model_dir() { return model_root() / "parakeet-tdt-110m"; }
 fs::path live_model_dir() { return model_root() / "nemo-streaming-480ms"; }
 
-ModelFiles model_files(const fs::path& dir) {
+ModelFiles model_files(const fs::path& dir, bool packed) {
     if (!fs::is_directory(dir))
         throw std::runtime_error("Model directory not found: " + dir.string() +
                                  " (run src/captions/models/int8_zip/scripts/fetch_models.ps1)");
     // A CTC export is one graph (model.int8.onnx); transducers have three.
     if (fs::exists(dir / "model.int8.onnx")) return {dir / "model.int8.onnx", {}, {}, dir / "tokens.txt"};
+    if (packed && fs::exists(dir / detail::kPackedEncoder))
+        return {dir / detail::kPackedEncoder, graph(dir, "decoder"), graph(dir, "joiner"), dir / "tokens.txt"};
     return {graph(dir, "encoder"), graph(dir, "decoder"), graph(dir, "joiner"), dir / "tokens.txt"};
 }
 
-std::vector<float> load_audio(const fs::path& path, const fs::path& ffmpeg_path) {
+fs::path pack_model(const fs::path& dir) {
+    const auto out = dir / detail::kPackedEncoder;
+    const auto bytes = detail::pack_fastconformer(graph(dir, "encoder"));
+    const auto partial = fs::path(out).concat(".tmp");  // never leave a half-written model behind
+    {
+        std::ofstream file(partial, std::ios::binary);
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write " + partial.string());
+    }
+    fs::rename(partial, out);
+    return out;
+}
+
+std::vector<float> load_audio(const fs::path& path, const fs::path& ffmpeg_path, std::uint32_t sample_rate) {
     if (!fs::exists(path)) throw std::runtime_error("Input not found: " + path.string());
+    if (sample_rate < 8000 || sample_rate > 768000) throw std::invalid_argument("sample_rate must be 8000..768000");
     if (lower(path.extension().string()) == ".wav") {
-        try { return read_wav_mono(path, 16000).samples; }
+        std::optional<Wav> wav;
+        try { wav = read_wav_mono(path, 0); }  // native rate
         catch (const std::exception&) { /* compressed/extensible WAV: fall through to ffmpeg */ }
+        if (wav) {
+            if (static_cast<std::uint32_t>(wav->sample_rate_hz) == sample_rate) return std::move(wav->samples);
+            return Resampler(static_cast<std::uint32_t>(wav->sample_rate_hz), sample_rate)
+                .run(wav->samples.data(), wav->samples.size());
+        }
     }
     const auto ffmpeg = find_ffmpeg(ffmpeg_path);
     // cmd.exe strips the outer quote pair, so the whole command is quoted once more.
     const std::string command = "\"\"" + ffmpeg.string() + "\" -nostdin -v error -i \"" + path.string() +
-                                "\" -vn -ac 1 -ar 16000 -f f32le -\"";
+                                "\" -vn -ac 1 -ar " + std::to_string(sample_rate) + " -f f32le -\"";
 #ifdef _WIN32
     FILE* pipe = _popen(command.c_str(), "rb");
 #else
@@ -128,7 +165,9 @@ std::vector<float> load_audio(const fs::path& path, const fs::path& ffmpeg_path)
 
 CaptionEngine::CaptionEngine(CaptionEngineConfig config) : config_(std::move(config)) {
     if (config_.models.empty()) config_.models = default_model_dir();
-    const auto files = model_files(config_.models);
+    const auto files = model_files(config_.models, config_.optimize_encoder);
+    if (files.encoder.extension() == ".pack" && config_.segmenter.max_seconds > 20.4)
+        throw std::invalid_argument("The packed model takes segments of at most 20 s (max_seconds / --max-seg)");
     BatchAsrConfig c;
     c.encoder = files.encoder; c.decoder = files.decoder; c.joiner = files.joiner; c.tokens = files.tokens;
     c.workers = config_.workers;
@@ -136,15 +175,17 @@ CaptionEngine::CaptionEngine(CaptionEngineConfig config) : config_(std::move(con
     c.batch = config_.batch;
     c.beam = config_.beam;
     c.share_sessions = config_.share_sessions;
+    c.optimize_encoder = config_.optimize_encoder;
     c.hotwords = config_.hotwords;
     c.hotword_boost = config_.hotword_boost;
     c.hotword_start = config_.hotword_start;
+    c.blank_penalty = config_.blank_penalty;
     asr_ = std::make_unique<BatchOnnxAsr>(c);
     if (config_.use_vad) {
         if (config_.vad.empty()) config_.vad = model_root() / "silero-vad" / "silero_vad.onnx";
         if (!fs::exists(config_.vad))
             throw std::runtime_error("VAD model not found: " + config_.vad.string() + " (or disable it with use_vad = false)");
-        vad_ = std::make_unique<SileroVad>(config_.vad, 4);
+        vad_ = std::make_unique<SileroVad>(config_.vad, config_.workers);
     }
 }
 CaptionEngine::~CaptionEngine() = default;
@@ -162,7 +203,12 @@ std::vector<SegmentResult> CaptionEngine::transcribe_pcm(std::span<const float> 
         const double seconds = audio.size() / 16000.0;
         const double per_worker = asr_->batch() > 1 ? 4.0 : 2.0;  // enough to fill each worker's batches
         const double target = seconds / (std::max(1, asr_->workers()) * per_worker);
-        segmenter.max_seconds = std::clamp(target, 4.0, config_.segmenter.max_seconds);
+        // Floor: offline models (batch 1) need sentence context; streaming
+        // Zipformer2 segments only need enough length to fill their batches.
+        const double floor = config_.adaptive_floor_seconds > 0 ? config_.adaptive_floor_seconds
+                                                                 : asr_->batch() > 1 ? 4.0 : 8.0;
+        segmenter.max_seconds = std::clamp(target, std::min(floor, config_.segmenter.max_seconds),
+                                           config_.segmenter.max_seconds);
         segmenter.min_seconds = std::min(segmenter.min_seconds, segmenter.max_seconds * 0.4);
     }
     return run({audio}, segmenter).front();
@@ -181,19 +227,7 @@ std::vector<std::vector<SegmentResult>> CaptionEngine::run(const std::vector<std
     std::vector<std::vector<float>> prob(recordings.size());
     if (vad_) {
         const auto started = std::chrono::steady_clock::now();
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> threads;
-        std::exception_ptr failure;
-        std::mutex failure_mutex;
-        const size_t n = std::min<size_t>(recordings.size(), std::max(1U, std::thread::hardware_concurrency()));
-        for (size_t t = 0; t < n; ++t)
-            threads.emplace_back([&] {
-                try {
-                    for (size_t i; (i = next.fetch_add(1)) < recordings.size();) prob[i] = vad_->probabilities(recordings[i]);
-                } catch (...) { std::lock_guard lock(failure_mutex); failure = std::current_exception(); }
-            });
-        for (auto& t : threads) t.join();
-        if (failure) std::rethrow_exception(failure);
+        prob = vad_->probabilities(recordings);
         vad_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     }
     struct Piece { size_t recording; Span span; float speech; };

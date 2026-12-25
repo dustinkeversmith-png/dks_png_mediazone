@@ -25,10 +25,16 @@ struct BatchAsrConfig {
     // All workers call one set of sessions concurrently (load once). Use with
     // threads_per_worker = 1 so each Run executes on its calling thread.
     bool share_sessions = false;
+    // NeMo encoders with batch 1: run a rewritten graph (graph_optimizer.hpp),
+    // built once and cached. false = the encoder exactly as exported.
+    bool optimize_encoder = true;
     // Domain terms favoured during greedy/TDT decoding (not Zipformer2 beam search).
     std::vector<HotwordPhrase> hotwords;
     float hotword_boost = 2.0F;
     float hotword_start = 0.25F;  // fraction of the boost given to a phrase's first token
+    // TDT decoding: subtracted from the blank logit, so hesitant speech is
+    // written down instead of skipped (trades deletions for insertions).
+    float blank_penalty = 0.0F;
 };
 
 // Long-form splitting. Speech regions come from the same RMS gate as the

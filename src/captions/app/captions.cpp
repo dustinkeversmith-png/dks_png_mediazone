@@ -92,6 +92,8 @@ TUNING
   --private-sessions   give each worker its own model copy (more memory, slower load)
   --packet-ms N        live packet size, 10..160 (default 100)
   --no-gate            live mode: decode silence too
+  --pack-model <dir>   write encoder.int5.pack (half the size, same speed) from the
+                       INT8 or FP32 encoder in <dir>; it is then used instead
   --models <dir>       another model directory (Parakeet/NeMo or Zipformer2 export)
   --verbose            time breakdown after batch captioning
   --quiet              no progress/statistics on stderr
@@ -110,7 +112,8 @@ const std::map<std::string, bool> kFlags = {
     {"--dump-vad", false}, {"--min-confidence", true}, {"--speech-floor", true},
     {"--hotwords", true}, {"--hotword", true}, {"--hotword-boost", true},
     {"--hotword-start", true}, {"--streams", true}, {"--no-agc", false}, {"--agc-target", true},
-    {"--live-model", true}, {"--agc-quiet", true}, {"--score-hyp", true}};
+    {"--live-model", true}, {"--agc-quiet", true}, {"--score-hyp", true}, {"--adaptive-floor", true},
+    {"--original-encoder", false}, {"--pack-model", true}, {"--blank-penalty", true}, {"--hangover-ms", true}, {"--pad-ms", true}};
 
 struct Args {
     std::map<std::string, std::string> values;
@@ -200,10 +203,15 @@ captions::CaptionEngineConfig engine_config(const Args& a) {
     c.ffmpeg = a.get("--ffmpeg");
     c.share_sessions = !a.has("--private-sessions");
     c.adaptive_segments = !a.has("--fixed-seg");
+    c.optimize_encoder = !a.has("--original-encoder");
+    c.adaptive_floor_seconds = a.number("--adaptive-floor", 0);
     c.use_vad = !a.has("--no-vad");
     c.min_confidence = static_cast<float>(a.number("--min-confidence", c.min_confidence));
     c.speech_floor = static_cast<float>(a.number("--speech-floor", c.speech_floor));
     c.segmenter.vad_threshold = static_cast<float>(a.number("--vad-threshold", c.segmenter.vad_threshold));
+    c.segmenter.hangover_ms = a.integer("--hangover-ms", c.segmenter.hangover_ms);
+    c.segmenter.pad_ms = a.integer("--pad-ms", c.segmenter.pad_ms);
+    c.blank_penalty = static_cast<float>(a.number("--blank-penalty", c.blank_penalty));
     c.hotwords = hotword_list(a);
     c.hotword_boost = static_cast<float>(a.number("--hotword-boost", c.hotword_boost));
     c.hotword_start = static_cast<float>(a.number("--hotword-start", c.hotword_start));
@@ -244,7 +252,8 @@ void print_batch_stats(const captions::BatchAsrStats& s, double extra_seconds) {
 void print_breakdown(const captions::BatchAsrStats& s, double setup_seconds) {
     std::cerr << std::fixed << std::setprecision(2) << "  setup (load + decode input) " << setup_seconds
               << " s, transcribe wall " << s.wall_seconds << " s; summed worker time: features "
-              << s.fbank_seconds << " s, encoder " << s.encoder_seconds << " s, search " << s.search_seconds << " s\n";
+              << s.fbank_seconds << " s, encoder " << s.encoder_seconds << " s, search " << s.search_seconds
+              << " s; VAD wall " << s.vad_seconds << " s\n";
 }
 
 void print_timing(double load, double decode, double audio_s, double transcribe, double total);
@@ -762,6 +771,11 @@ int run_self_test(const Args& a) {
 int main(int argc, char** argv) try {
     const Args a(argc, argv);
     if (argc == 1 || a.has("--help") || a.has("-h")) { std::cout << kUsage; return 0; }
+    if (a.has("--pack-model")) {
+        const auto out = captions::pack_model(a.get("--pack-model"));
+        std::cout << "Wrote " << out.string() << " (" << fs::file_size(out) / 1000000 << " MB)\n";
+        return 0;
+    }
     if (a.has("--self-test")) return run_self_test(a);
     if (a.has("--benchmark") || a.has("--eval")) return run_benchmark(a);
     const auto mode = a.has("--mic") ? std::string("live") : a.get("--mode", "batch");

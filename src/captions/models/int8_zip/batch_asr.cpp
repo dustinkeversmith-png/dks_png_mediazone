@@ -1,4 +1,5 @@
 #include <captions/batch_asr.hpp>
+#include "graph_optimizer.hpp"
 #include "ort_graph.hpp"
 #include <algorithm>
 #include <array>
@@ -6,6 +7,8 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <fstream>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -111,11 +114,48 @@ struct Job {
 // worker's matrix kernels on their own threads.
 // A CTC model has only the encoder graph; transducers add decoder and joiner.
 struct Worker {
+    bool rewritten = false;  // encoder is the fast one-segment graph (graph_optimizer.hpp)
     Graph encoder;
     std::unique_ptr<Graph> decoder, joiner;
-    Worker(Ort::Env& env, const BatchAsrConfig& c) : encoder(env, c.encoder, c.threads_per_worker, c.spin) {
+    Worker(Ort::Env& e, const BatchAsrConfig& c) : encoder(load_encoder(e, c, rewritten)), env(e), config(c) {
         if (!c.decoder.empty()) decoder = std::make_unique<Graph>(env, c.decoder, 1);
         if (!c.joiner.empty()) joiner = std::make_unique<Graph>(env, c.joiner, 1);
+    }
+    // The encoder for a call of `batch` segments and `frames` output frames:
+    // the exported graph, loaded on first use, where the fast one does not apply.
+    Graph& encoder_for(std::int64_t batch, int frames) {
+        if (!rewritten || (batch == 1 && frames <= detail::kMaxEncoderFrames)) return encoder;
+        if (is_packed(config)) throw std::runtime_error("A packed encoder takes one segment of at most 20.48 s per call");
+        std::lock_guard lock(general_mutex);
+        if (!general) general = std::make_unique<Graph>(env, config.encoder, config.threads_per_worker, config.spin);
+        return *general;
+    }
+    static bool is_packed(const BatchAsrConfig& c) { return c.encoder.extension() == ".pack"; }
+private:
+    Ort::Env& env;
+    const BatchAsrConfig& config;
+    std::unique_ptr<Graph> general;
+    std::mutex general_mutex;
+    static Graph load_encoder(Ort::Env& env, const BatchAsrConfig& c, bool& rewritten) {
+        if (is_packed(c)) {
+            if (c.batch > 1) throw std::invalid_argument("A packed encoder decodes one segment per call; use batch 1");
+            rewritten = true;
+            return Graph(env, c.encoder, c.threads_per_worker, c.spin);
+        }
+        // Zipformer2 vocabularies start with <blk>; NeMo ones end with it.
+        std::string first;
+        std::getline(std::ifstream(c.tokens) >> std::ws, first);
+        if (c.optimize_encoder && c.batch <= 1 && first.rfind("<blk>", 0) != 0) {
+            try {
+                Graph g(env, c.encoder, c.threads_per_worker, c.spin, detail::optimize_fastconformer,
+                        ".captions" + std::to_string(detail::kGraphOptimizerVersion));
+                rewritten = true;
+                return g;
+            } catch (const std::exception& e) {
+                std::cerr << "warning: using the encoder as exported (" << e.what() << ")\n";
+            }
+        }
+        return Graph(env, c.encoder, c.threads_per_worker, c.spin);
     }
 };
 
@@ -564,7 +604,7 @@ struct BatchOnnxAsr::Impl {
             Ort::Value::CreateTensor<float>(memory, x.data(), x.size(), xs.data(), xs.size()),
             Ort::Value::CreateTensor<std::int64_t>(memory, lengths.data(), lengths.size(), ls.data(), ls.size())};
         t0 = Clock::now();
-        auto out = w.encoder.run(in);
+        auto out = w.encoder_for(B, subsampled(T)).run(in);
         timing.encoder += seconds(t0);
         t0 = Clock::now();
         const double frame_seconds = subsampling * 0.01;
@@ -660,6 +700,7 @@ struct BatchOnnxAsr::Impl {
                 // Domain-term bias applies to the choice only; confidence stays the model's own.
                 std::copy_n(row, V, biased.data());
                 hotwords.bias(hot[b], biased.data(), V);
+                biased[static_cast<size_t>(blank)] -= config.blank_penalty;
                 const int token = static_cast<int>(std::max_element(biased.begin(), biased.end()) - biased.begin());
                 int advance = token == blank ? 1 : 0;
                 if (tdt) {

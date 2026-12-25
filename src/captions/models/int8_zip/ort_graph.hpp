@@ -1,6 +1,7 @@
 #pragma once
 // ONNX session wrapper and filterbank settings shared by the streaming and
 // batch Zipformer engines, so both read the same graph contract.
+#include "graph_optimizer.hpp"
 #include "ort_session_options.hpp"
 #include <kaldi-native-fbank/csrc/online-feature.h>
 #include <cctype>
@@ -38,19 +39,28 @@ inline std::string cpu_brand() {
 // load saves the optimized graph to <model dir>/.ort-cache/ (keyed by ORT
 // version, model size + mtime and CPU); later loads read it with optimization
 // off. Any cache problem falls back to optimizing the original model.
-inline Ort::Session load_session(Ort::Env& env, const std::filesystem::path& path, Ort::SessionOptions options) {
+// `rewrite` (optional, `tag` in the cache key) turns the model file into the
+// serialized model to optimize; it runs only when the cache has no copy yet.
+inline Ort::Session load_session(Ort::Env& env, const std::filesystem::path& path, Ort::SessionOptions options,
+                                 std::string (*rewrite)(const std::filesystem::path&) = nullptr,
+                                 const std::string& tag = {}) {
+    auto open = [&](const Ort::SessionOptions& o) {
+        if (!rewrite) return Ort::Session(env, path.c_str(), o);
+        const std::string model = rewrite(path);
+        return Ort::Session(env, model.data(), model.size(), o);
+    };
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto size = fs::file_size(path, ec);
     const auto time = fs::last_write_time(path, ec).time_since_epoch().count();
-    if (ec) return Ort::Session(env, path.c_str(), options);
+    if (ec) return open(options);
     // One loader at a time per process decides whether to read or write the
     // cache, so concurrent engines never race on the same file.
     static std::mutex cache_mutex;
     std::lock_guard lock(cache_mutex);
     const fs::path dir = path.parent_path() / ".ort-cache";
     const fs::path cached = dir / (path.stem().string() + "." + OrtGetApiBase()->GetVersionString() + "." +
-                                   std::to_string(size) + "." + std::to_string(time) + "." + cpu_brand() + ".onnx");
+                                   std::to_string(size) + "." + std::to_string(time) + "." + cpu_brand() + tag + ".onnx");
     if (fs::exists(cached, ec)) {
         try {
             Ort::SessionOptions fast = options.Clone();
@@ -59,15 +69,59 @@ inline Ort::Session load_session(Ort::Env& env, const std::filesystem::path& pat
         } catch (const Ort::Exception&) { fs::remove(cached, ec); }
     }
     fs::create_directories(dir, ec);
-    if (ec) return Ort::Session(env, path.c_str(), options);
+    if (ec) return open(options);
     // Write under a unique name, then rename, so concurrent loads never read a partial file.
     const fs::path partial = cached.string() + "." + std::to_string(std::random_device{}()) + ".tmp";
     Ort::SessionOptions saving = options.Clone();
     saving.SetOptimizedModelFilePath(partial.c_str());
     saving.SetLogSeverityLevel(3);  // the CPU-specific-graph warning is expected: the key includes the CPU
-    Ort::Session session(env, path.c_str(), saving);
+    Ort::Session session = open(saving);
     fs::rename(partial, cached, ec);
     if (ec) fs::remove(partial, ec);
+    return session;
+}
+
+// Packed encoders (encoder.int5.pack). The cache keeps only the optimized graph
+// structure; the weights always come from the pack.
+inline Ort::Session load_packed_session(Ort::Env& env, const std::filesystem::path& pack, Ort::SessionOptions options) {
+    namespace fs = std::filesystem;
+    static std::mutex cache_mutex;
+    std::lock_guard lock(cache_mutex);
+    std::error_code ec;
+    const fs::path dir = pack.parent_path() / ".ort-cache";
+    const auto size = fs::file_size(pack);
+    const fs::path cached = dir / (pack.stem().string() + "." + OrtGetApiBase()->GetVersionString() + "." + std::to_string(size) + "." +
+                                   std::to_string(fs::last_write_time(pack).time_since_epoch().count()) + "." + cpu_brand() + ".graph");
+    if (fs::exists(cached, ec)) {
+        try {
+            const std::string model = unpack_encoder(pack, cached);
+            Ort::SessionOptions fast = options.Clone();
+            fast.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+            return Ort::Session(env, model.data(), model.size(), fast);
+        } catch (const std::exception&) { fs::remove(cached, ec); }
+    }
+    const std::string model = unpack_encoder(pack);
+    fs::create_directories(dir, ec);
+    const std::string unique = cached.string() + "." + std::to_string(std::random_device{}());
+    const fs::path full = unique + ".onnx.tmp", partial = unique + ".tmp";
+    Ort::SessionOptions saving = options.Clone();
+    if (!ec) saving.SetOptimizedModelFilePath(full.c_str());
+    saving.SetLogSeverityLevel(3);
+    Ort::Session session(nullptr);
+    try { session = Ort::Session(env, model.data(), model.size(), saving); }
+    catch (const Ort::Exception&) {  // e.g. a read-only model directory
+        fs::remove(full, ec);
+        return Ort::Session(env, model.data(), model.size(), options);
+    }
+    try {
+        const std::string skeleton = make_skeleton(full, model, pack);
+        std::ofstream out(partial, std::ios::binary);
+        out.write(skeleton.data(), static_cast<std::streamsize>(skeleton.size()));
+        out.close();
+        if (out) fs::rename(partial, cached, ec);
+    } catch (const std::exception&) { /* no cache: the next load optimizes again */ }
+    fs::remove(full, ec);
+    fs::remove(partial, ec);
     return session;
 }
 
@@ -75,8 +129,10 @@ struct Graph {
     Ort::Session session;
     std::vector<std::string> inputs, outputs;
     std::vector<const char*> in_names, out_names;
-    Graph(Ort::Env& env, const std::filesystem::path& path, int threads, bool spin = false)
-        : session(load_session(env, path, cpu_session_options(threads, spin))) {
+    Graph(Ort::Env& env, const std::filesystem::path& path, int threads, bool spin = false,
+          std::string (*rewrite)(const std::filesystem::path&) = nullptr, const std::string& tag = {})
+        : session(path.extension() == ".pack" ? load_packed_session(env, path, cpu_session_options(threads, spin))
+                                              : load_session(env, path, cpu_session_options(threads, spin), rewrite, tag)) {
         Ort::AllocatorWithDefaultOptions allocator;
         for (size_t i = 0; i < session.GetInputCount(); ++i)
             inputs.emplace_back(session.GetInputNameAllocated(i, allocator).get());

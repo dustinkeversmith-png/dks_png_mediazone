@@ -37,9 +37,11 @@ if(CAPTIONS_ENABLE_STREAMING_ASR)
     add_library(captions_streaming_asr
         models/int8_zip/streaming_asr.cpp
         models/int8_zip/batch_asr.cpp
+        models/int8_zip/graph_optimizer.cpp
         models/int8_zip/caption_engine.cpp
         models/int8_zip/vad.cpp
-        models/int8_zip/hotwords.cpp)
+        models/int8_zip/hotwords.cpp
+        models/int8_zip/resample.cpp)
     target_compile_features(captions_streaming_asr PUBLIC cxx_std_20)
     target_include_directories(captions_streaming_asr
         PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/models/int8_zip/include"
@@ -80,4 +82,79 @@ if(CAPTIONS_ENABLE_STREAMING_ASR)
         add_test(NAME captions-self-test COMMAND captions
             --self-test "${CMAKE_CURRENT_SOURCE_DIR}/../../data/audio/librispeech")
     endif()
+
+    # ---- caption_engine: the embeddable library (lib/README.md) ------------
+    # C API (captions.h) over AudioCaptionSpan timelines, plus a header-only
+    # C++ wrapper (captions.hpp). Shared by default: only the C ABI crosses the
+    # DLL boundary, so consumers may use any compiler or runtime settings.
+    option(CAPTIONS_LIB_STATIC "Build caption_engine as a static library" OFF)
+    option(CAPTIONS_INSTALL_MODELS "Install the model files with the library" OFF)
+    if(CAPTIONS_LIB_STATIC)
+        add_library(caption_engine STATIC lib/captions_c.cpp)
+        target_compile_definitions(caption_engine PUBLIC CAPTIONS_STATIC)
+    else()
+        add_library(caption_engine SHARED lib/captions_c.cpp)
+        target_compile_definitions(caption_engine PRIVATE CAPTIONS_BUILDING_DLL)
+    endif()
+    add_library(captions::caption_engine ALIAS caption_engine)
+    target_compile_features(caption_engine PUBLIC cxx_std_20)
+    target_include_directories(caption_engine PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/lib/include>"
+        "$<INSTALL_INTERFACE:include>")
+    target_link_libraries(caption_engine PRIVATE captions_streaming_asr captions_common)
+    set_target_properties(caption_engine PROPERTIES VERSION 1.0.0 SOVERSION 1)
+    if(MSVC)
+        target_compile_options(caption_engine PRIVATE /W4 /permissive-)
+    endif()
+
+    # Example and API test: link only the public library, like a consumer would.
+    add_executable(caption_timeline lib/examples/caption_timeline.cpp)
+    target_link_libraries(caption_timeline PRIVATE captions::caption_engine)
+    add_executable(test_caption_api lib/tests/test_caption_api.cpp)
+    target_link_libraries(test_caption_api PRIVATE captions::caption_engine)
+    if(WIN32)
+        add_custom_command(TARGET caption_engine POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE_DIR:caption_engine>"
+            VERBATIM)
+    endif()
+    if(EXISTS "${CAPTIONS_MODEL_ROOT}/parakeet-tdt-110m/tokens.txt" AND
+       EXISTS "${CAPTIONS_MODEL_ROOT}/nemo-streaming-480ms/tokens.txt" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../data/audio/librispeech/sample_000003.wav")
+        add_test(NAME caption-api-test COMMAND test_caption_api
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../data/audio/librispeech/sample_000003.wav")
+    endif()
+
+    # `cmake --install build --config Release --prefix <dir>` lays out
+    #   include/captions/{captions.h,captions.hpp}  lib/caption_engine.lib
+    #   bin/{caption_engine,onnxruntime,kaldi-native-fbank-core}.dll
+    #   lib/cmake/captions/  (find_package(captions) -> captions::caption_engine)
+    #   share/captions/models/  (with -DCAPTIONS_INSTALL_MODELS=ON)
+    # Static builds are for in-tree use (add_subdirectory); their private
+    # dependencies would have to join the export set, so only shared installs.
+    if(NOT CAPTIONS_LIB_STATIC)
+    include(CMakePackageConfigHelpers)
+    install(TARGETS caption_engine EXPORT captionsTargets
+        RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
+    install(FILES lib/include/captions/captions.h lib/include/captions/captions.hpp DESTINATION include/captions)
+    if(WIN32)
+        install(FILES "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE:kaldi-native-fbank-core>"
+            DESTINATION bin)
+    endif()
+    install(EXPORT captionsTargets NAMESPACE captions:: DESTINATION lib/cmake/captions)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/captionsConfig.cmake"
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/captionsTargets.cmake\")\n")
+    write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/captionsConfigVersion.cmake"
+        VERSION 1.0.0 COMPATIBILITY SameMajorVersion)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/captionsConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/captionsConfigVersion.cmake" DESTINATION lib/cmake/captions)
+    if(CAPTIONS_INSTALL_MODELS)
+        foreach(model parakeet-tdt-110m silero-vad nemo-streaming-480ms nemo-streaming-1040ms)
+            if(EXISTS "${CAPTIONS_MODEL_ROOT}/${model}")
+                install(DIRECTORY "${CAPTIONS_MODEL_ROOT}/${model}" DESTINATION share/captions/models
+                    PATTERN ".ort-cache" EXCLUDE PATTERN "test_wavs" EXCLUDE)
+            endif()
+        endforeach()
+    endif()
+    endif()  # NOT CAPTIONS_LIB_STATIC
 endif()
